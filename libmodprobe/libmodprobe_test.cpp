@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <modprobe/modprobe.h>
+#include <modprobe/utils.h>
 
 #include "libmodprobe_test.h"
 #include "module_config_test.h"
@@ -31,6 +32,15 @@ std::vector<std::string> test_modules;
 
 // Used by libmodprobe_ext_test to report which modules would have been loaded.
 std::vector<std::string> modules_loaded;
+
+TEST(libmodprobe, LoadSequentialOptionBoundaries) {
+    using android::modprobe::FindLoadSequential;
+    EXPECT_EQ(0u, FindLoadSequential("load_sequential=1"));
+    EXPECT_EQ(4u, FindLoadSequential("x=2\tload_sequential=1 y=3"));
+    EXPECT_EQ(std::string_view::npos, FindLoadSequential("myload_sequential=1 load_sequential=10"));
+    EXPECT_EQ(std::string_view::npos, FindLoadSequential("msg=\"a load_sequential=1 b\""));
+    EXPECT_EQ(std::string_view::npos, FindLoadSequential("flag=load_sequential=1"));
+}
 
 TEST(libmodprobe, Test) {
     kernel_cmdline =
