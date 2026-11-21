@@ -1237,10 +1237,12 @@ static void SetSafetyNetProps() {
         {"oplusboot.verifiedbootstate", "green"},
         {"ro.oem_unlock_supported", "0"},
         {"ro.crypto.state", "encrypted"},
-        {"ro.boot.flash.locked", "1"},
         {"ro.is_ever_orange", "0"},
         {"ro.secureboot.devicelock", "1"},
-        {"ro.secureboot.lockstate", "locked"}
+        {"ro.secureboot.lockstate", "locked"},
+        {"ro.boot.selinux", "enforcing"},
+        {"ro.build.selinux", "1"},
+        {"ro.build.selinux.enforce", "1"}
     };
 
     for (const auto& [name, value] : props) {
