@@ -1167,35 +1167,72 @@ static void property_initialize_ro_vendor_api_level() {
     }
 }
 
+static uint64_t ParseAvbHeaderSize(const uint8_t* header, size_t len) {
+    if (len < 28 || memcmp(header, "AVB0", 4) != 0) {
+        return 0;
+    }
+    uint64_t auth = 0;
+    uint64_t aux = 0;
+    for (int i = 12; i < 20; ++i) auth = (auth << 8) | header[i];
+    for (int i = 20; i < 28; ++i) aux = (aux << 8) | header[i];
+    if (auth > UINT64_MAX - 256 || aux > UINT64_MAX - 256 - auth) {
+        return 0;
+    }
+    uint64_t size = 256 + auth + aux;
+    if (size < 256 || size > 1048576) {
+        return 0;
+    }
+    return size;
+}
+
 static std::string GetVbmetaSize() {
     std::string suffix = android::base::GetProperty("ro.boot.slot_suffix", "");
     if (suffix.empty()) {
         LOG(INFO) << "GetVbmetaSize: ro.boot.slot_suffix is empty";
     }
-    
+
     std::string path = "/dev/block/by-name/vbmeta" + suffix;
     LOG(INFO) << "GetVbmetaSize: Attempting to open " << path;
-    
+
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         LOG(ERROR) << "GetVbmetaSize: Failed to open " << path << ": " << strerror(errno);
         return "";
     }
-    
-    uint64_t size = 0;
-    if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
-        LOG(ERROR) << "GetVbmetaSize: ioctl(BLKGETSIZE64) failed for " << path << ": " << strerror(errno);
-        off_t seek_size = lseek(fd, 0, SEEK_END);
-        if (seek_size < 0) {
-            LOG(ERROR) << "GetVbmetaSize: lseek failed for " << path << ": " << strerror(errno);
-            close(fd);
-            return "";
-        }
-        size = static_cast<uint64_t>(seek_size);
+
+    uint8_t header[256];
+    size_t total_read = 0;
+    while (total_read < sizeof(header)) {
+        ssize_t n = TEMP_FAILURE_RETRY(read(fd, header + total_read, sizeof(header) - total_read));
+        if (n <= 0) break;
+        total_read += static_cast<size_t>(n);
     }
-    
+
+    uint64_t size = ParseAvbHeaderSize(header, total_read);
+    if (size == 0) {
+        LOG(WARNING) << "GetVbmetaSize: Invalid or missing AVB0 header in " << path
+                     << ", falling back to partition size";
+        if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+            LOG(ERROR) << "GetVbmetaSize: ioctl(BLKGETSIZE64) failed for " << path << ": "
+                       << strerror(errno);
+            off_t seek_size = lseek(fd, 0, SEEK_END);
+            if (seek_size < 0) {
+                LOG(ERROR) << "GetVbmetaSize: lseek failed for " << path << ": "
+                           << strerror(errno);
+                close(fd);
+                return "";
+            }
+            size = static_cast<uint64_t>(seek_size);
+        }
+    }
+
     close(fd);
-    
+
+    if (size == 0) {
+        LOG(ERROR) << "GetVbmetaSize: Could not determine size of " << path;
+        return "";
+    }
+
     LOG(INFO) << "GetVbmetaSize: Size of " << path << ": " << size;
     return std::to_string(size);
 }
@@ -1257,19 +1294,25 @@ static void SetSafetyNetProps() {
 }
 
 void LoadVbMetaOverrides() {
-    uint32_t res;
+    std::string existing_size = android::base::GetProperty("ro.boot.vbmeta.size", "");
+    if (!existing_size.empty() && existing_size != "0") {
+        LOG(INFO) << "GetVbmetaSize: Preserving existing ro.boot.vbmeta.size='" << existing_size << "'";
+        return;
+    }
+
     std::string error;
     std::string vbmeta_size = GetVbmetaSize();
-    if (!vbmeta_size.empty()) {
-        res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
-        if (res == PROP_SUCCESS) {
-            LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
-        } else {
-            LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size 
-                       << "': err=" << res << " (" << error << ")";
-        }
+    if (vbmeta_size.empty()) {
+        vbmeta_size = "4096";
+        LOG(WARNING) << "GetVbmetaSize: Falling back to default vbmeta size 4096";
+    }
+
+    uint32_t res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
+    if (res == PROP_SUCCESS) {
+        LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
     } else {
-        LOG(INFO) << "GetVbmetaSize: Failed to get vbmeta size";
+        LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size
+                   << "': err=" << res << " (" << error << ")";
     }
 }
 
