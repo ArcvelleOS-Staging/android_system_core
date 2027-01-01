@@ -55,6 +55,7 @@
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <fs_mgr.h>
+#include <libavb/libavb.h>
 #include <private/android_filesystem_config.h>
 #include <property_info_parser/property_info_parser.h>
 #include <property_info_serializer/property_info_serializer.h>
@@ -1280,26 +1281,239 @@ static void SetSafetyNetProps() {
     }
 }
 
+static bool ReadFullyAt(int fd, off_t offset, uint8_t* buf, size_t size) {
+    size_t total_read = 0;
+    while (total_read < size) {
+        ssize_t n = TEMP_FAILURE_RETRY(
+                pread(fd, buf + total_read, size - total_read, offset + static_cast<off_t>(total_read)));
+        if (n <= 0) return false;
+        total_read += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool ReadVbmetaBlob(const std::string& partition, const std::string& suffix, bool is_main,
+                           std::vector<std::vector<uint8_t>>& blobs, uint32_t* out_flags) {
+    std::string path = "/dev/block/by-name/" + partition + suffix;
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        LOG(WARNING) << "GetVbmetaDigest: Failed to open " << path << ": " << strerror(errno);
+        return false;
+    }
+
+    uint8_t raw_header[sizeof(AvbVBMetaImageHeader)];
+    if (!ReadFullyAt(fd, 0, raw_header, sizeof(raw_header))) {
+        close(fd);
+        return false;
+    }
+
+    uint64_t offset = 0;
+    uint64_t vbmeta_size = 0;
+    if (memcmp(raw_header, AVB_MAGIC, AVB_MAGIC_LEN) == 0) {
+        vbmeta_size = ParseAvbHeaderSize(raw_header, sizeof(raw_header));
+    } else if (!is_main) {
+        uint64_t part_size = 0;
+        if (ioctl(fd, BLKGETSIZE64, &part_size) < 0) {
+            off_t seek_size = lseek(fd, 0, SEEK_END);
+            if (seek_size > 0) part_size = static_cast<uint64_t>(seek_size);
+        }
+        if (part_size >= sizeof(AvbFooter)) {
+            AvbFooter raw_footer{};
+            AvbFooter footer{};
+            off_t footer_offset = static_cast<off_t>(part_size - sizeof(AvbFooter));
+            if (ReadFullyAt(fd, footer_offset, reinterpret_cast<uint8_t*>(&raw_footer),
+                            sizeof(raw_footer)) &&
+                avb_footer_validate_and_byteswap(&raw_footer, &footer) &&
+                footer.vbmeta_size >= sizeof(AvbVBMetaImageHeader) &&
+                footer.vbmeta_size <= 1048576 &&
+                footer.vbmeta_offset <= part_size - footer.vbmeta_size) {
+                offset = footer.vbmeta_offset;
+                vbmeta_size = footer.vbmeta_size;
+            }
+        }
+    }
+
+    if (vbmeta_size < sizeof(AvbVBMetaImageHeader) || vbmeta_size > 1048576) {
+        close(fd);
+        return false;
+    }
+
+    std::vector<uint8_t> blob(static_cast<size_t>(vbmeta_size));
+    if (!ReadFullyAt(fd, static_cast<off_t>(offset), blob.data(), blob.size())) {
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    AvbVBMetaImageHeader hdr{};
+    avb_vbmeta_image_header_to_host_byte_order(
+            reinterpret_cast<const AvbVBMetaImageHeader*>(blob.data()), &hdr);
+    if (memcmp(hdr.magic, AVB_MAGIC, AVB_MAGIC_LEN) != 0) {
+        return false;
+    }
+    if (hdr.authentication_data_block_size > blob.size() ||
+        hdr.auxiliary_data_block_size > blob.size() - hdr.authentication_data_block_size) {
+        return false;
+    }
+    uint64_t expected_size = sizeof(AvbVBMetaImageHeader) +
+                             hdr.authentication_data_block_size +
+                             hdr.auxiliary_data_block_size;
+    if (expected_size != blob.size()) {
+        return false;
+    }
+
+    if (out_flags) *out_flags = hdr.flags;
+    blobs.push_back(std::move(blob));
+    return true;
+}
+
+struct ChainPartitionRef {
+    std::string name;
+    bool use_ab;
+};
+
+static bool CollectChainPartitionsCallback(const AvbDescriptor* descriptor, void* user_data) {
+    auto* refs = static_cast<std::vector<ChainPartitionRef>*>(user_data);
+    AvbDescriptor desc{};
+    if (!avb_descriptor_validate_and_byteswap(descriptor, &desc)) {
+        return false;
+    }
+    if (desc.tag != AVB_DESCRIPTOR_TAG_CHAIN_PARTITION) {
+        return true;
+    }
+    AvbChainPartitionDescriptor chain_desc{};
+    if (!avb_chain_partition_descriptor_validate_and_byteswap(
+                reinterpret_cast<const AvbChainPartitionDescriptor*>(descriptor), &chain_desc)) {
+        return false;
+    }
+    const char* name_ptr =
+            reinterpret_cast<const char*>(descriptor) + sizeof(AvbChainPartitionDescriptor);
+    if (chain_desc.partition_name_len == 0 || chain_desc.partition_name_len > 64) {
+        return false;
+    }
+    bool use_ab = (chain_desc.flags & AVB_CHAIN_PARTITION_DESCRIPTOR_FLAGS_DO_NOT_USE_AB) == 0;
+    refs->push_back(ChainPartitionRef{
+            std::string(name_ptr, chain_desc.partition_name_len),
+            use_ab,
+    });
+    return true;
+}
+
+static void LoadChainedVbmetaBlobs(const std::vector<uint8_t>& main_blob, const std::string& suffix,
+                                   std::vector<std::vector<uint8_t>>& blobs) {
+    static constexpr size_t kMaxVbmetaImages = 32;
+    std::vector<ChainPartitionRef> refs;
+    if (!avb_descriptor_foreach(main_blob.data(), main_blob.size(),
+                                CollectChainPartitionsCallback, &refs)) {
+        return;
+    }
+    for (const auto& ref : refs) {
+        if (blobs.size() >= kMaxVbmetaImages) break;
+        ReadVbmetaBlob(ref.name, ref.use_ab ? suffix : "", false, blobs, nullptr);
+    }
+}
+
+static std::string FormatHexDigest(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0xF]);
+        out.push_back(kHex[data[i] & 0xF]);
+    }
+    return out;
+}
+
+static std::string GetVbmetaDigest(uint64_t existing_total_size) {
+    std::string suffix = android::base::GetProperty("ro.boot.slot_suffix", "");
+    std::vector<std::vector<uint8_t>> blobs;
+    uint32_t main_flags = 0;
+    if (!ReadVbmetaBlob("vbmeta", suffix, true, blobs, &main_flags) || blobs.empty()) {
+        return "";
+    }
+
+    if ((main_flags & AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED) == 0) {
+        LoadChainedVbmetaBlobs(blobs[0], suffix, blobs);
+    } else if (existing_total_size > blobs[0].size()) {
+        // Some bootloaders still include chained vbmeta descriptors in vbmeta.size
+        // even when VERIFICATION_DISABLED is set in vbmeta flags.
+        std::vector<std::vector<uint8_t>> speculative = blobs;
+        LoadChainedVbmetaBlobs(speculative[0], suffix, speculative);
+        uint64_t total = 0;
+        for (const auto& b : speculative) total += b.size();
+        if (total == existing_total_size) {
+            blobs = std::move(speculative);
+        }
+    }
+
+    std::vector<AvbVBMetaData> images;
+    images.reserve(blobs.size());
+    for (auto& b : blobs) {
+        AvbVBMetaData meta{};
+        meta.vbmeta_data = b.data();
+        meta.vbmeta_size = b.size();
+        images.push_back(meta);
+    }
+
+    AvbSlotVerifyData slot_data{};
+    slot_data.vbmeta_images = images.data();
+    slot_data.num_vbmeta_images = images.size();
+
+    std::string hash_alg = android::base::GetProperty("ro.boot.vbmeta.hash_alg", "sha256");
+    if (hash_alg == "sha512") {
+        uint8_t digest[AVB_SHA512_DIGEST_SIZE];
+        avb_slot_verify_data_calculate_vbmeta_digest(&slot_data, AVB_DIGEST_TYPE_SHA512, digest);
+        return FormatHexDigest(digest, sizeof(digest));
+    }
+    uint8_t digest[AVB_SHA256_DIGEST_SIZE];
+    avb_slot_verify_data_calculate_vbmeta_digest(&slot_data, AVB_DIGEST_TYPE_SHA256, digest);
+    return FormatHexDigest(digest, sizeof(digest));
+}
+
 static void LoadVbMetaOverrides() {
+    std::string error;
+    uint64_t existing_total_size = 0;
     std::string existing_size = android::base::GetProperty("ro.boot.vbmeta.size", "");
     if (!existing_size.empty() && existing_size != "0") {
         LOG(INFO) << "GetVbmetaSize: Preserving existing ro.boot.vbmeta.size='" << existing_size << "'";
+        android::base::ParseUint(existing_size, &existing_total_size);
+    } else {
+        std::string vbmeta_size = GetVbmetaSize();
+        if (vbmeta_size.empty()) {
+            vbmeta_size = "4096";
+            LOG(WARNING) << "GetVbmetaSize: Falling back to default vbmeta size 4096";
+        } else {
+            android::base::ParseUint(vbmeta_size, &existing_total_size);
+        }
+
+        uint32_t res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
+        } else {
+            LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size
+                       << "': err=" << res << " (" << error << ")";
+        }
+    }
+
+    std::string existing_digest = android::base::GetProperty("ro.boot.vbmeta.digest", "");
+    if (!existing_digest.empty()) {
+        LOG(INFO) << "GetVbmetaDigest: Preserving existing ro.boot.vbmeta.digest";
         return;
     }
 
-    std::string error;
-    std::string vbmeta_size = GetVbmetaSize();
-    if (vbmeta_size.empty()) {
-        vbmeta_size = "4096";
-        LOG(WARNING) << "GetVbmetaSize: Falling back to default vbmeta size 4096";
+    std::string vbmeta_digest = GetVbmetaDigest(existing_total_size);
+    if (vbmeta_digest.empty()) {
+        LOG(WARNING) << "GetVbmetaDigest: Unable to derive vbmeta digest";
+        return;
     }
 
-    uint32_t res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
+    error.clear();
+    uint32_t res = PropertySetNoSocket("ro.boot.vbmeta.digest", vbmeta_digest, &error);
     if (res == PROP_SUCCESS) {
-        LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '" << vbmeta_size << "'";
+        LOG(INFO) << "GetVbmetaDigest: Property 'ro.boot.vbmeta.digest' set successfully";
     } else {
-        LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '" << vbmeta_size
-                   << "': err=" << res << " (" << error << ")";
+        LOG(ERROR) << "GetVbmetaDigest: Failed to set property 'ro.boot.vbmeta.digest': err="
+                   << res << " (" << error << ")";
     }
 }
 

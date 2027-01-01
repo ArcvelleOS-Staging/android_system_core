@@ -206,6 +206,7 @@ libinit_cc_defaults {
     ],
     shared_libs: [
         "libbase",
+        "libcrypto",
         "libcutils",
         "libdl",
         "libext4_utils",
